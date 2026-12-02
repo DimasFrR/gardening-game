@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sprout Valley — Grow the Best Garden</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #14261a; height: 100%; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; font-family: system-ui, sans-serif; }
+  #wrap { width: min(1280px, 100vw); }
+  canvas { display: block; width: 100%; height: auto; background: #7ec850; image-rendering: auto; cursor: pointer; }
+  #status { color: #cfe8c0; font-size: 13px; text-align: center; padding: 8px 12px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720"></canvas>
+  <div id="status">Loading Sprout Valley…</div>
+</div>
+<script>
+'use strict';
+// Sprout Valley — an original single-file gardening game, 100% offline.
+// Plant, water, harvest; pull weeds, squash pests; buy upgrades; beat the
+// season goal before the Harvest Festival. All art + sound drawn/synthesised
+// in code. No network requests, no external assets.
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const statusEl = document.getElementById('status');
+
+// ---------- utils ----------
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function rnd(a, b) { return a + Math.random() * (b - a); }
+function rndi(a, b) { return Math.floor(rnd(a, b + 1)); }
+function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+function mulberry32(seed) {
+  let s = seed >>> 0;
+  return function () {
+    s |= 0; s = (s + 0x6D2B79F5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------- audio (synthesised, no assets) ----------
+const AudioSys = {
+  ctx: null, muted: false, musicTimer: 0, musicStep: 0,
+  ensure() {
+    if (!this.ctx) { try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { this.ctx = null; } }
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+  },
+  tone(freq, dur, type, vol, slideTo) {
+    if (!this.ctx || this.muted) return;
+    const t0 = this.ctx.currentTime;
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    g.gain.setValueAtTime(vol || 0.12, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    o.connect(g); g.connect(this.ctx.destination);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  },
+  noise(dur, vol, freq) {
+    if (!this.ctx || this.muted) return;
+    const t0 = this.ctx.currentTime, len = Math.floor(this.ctx.sampleRate * dur);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = freq || 1200;
+    const g = this.ctx.createGain(); g.gain.setValueAtTime(vol || 0.1, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    src.connect(f); f.connect(g); g.connect(this.ctx.destination); src.start(t0);
+  },
+  plant() { this.tone(520, 0.12, 'triangle', 0.10, 780); },
+  water() { this.noise(0.35, 0.12, 900); this.tone(300, 0.25, 'sine', 0.06, 180); },
+  coin() { this.tone(880, 0.09, 'sine', 0.12); setTimeout(() => this.tone(1318, 0.14, 'sine', 0.12), 70); },
+  squash() { this.noise(0.12, 0.16, 500); this.tone(220, 0.12, 'square', 0.08, 60); },
+  weed() { this.noise(0.18, 0.10, 700); },
+  buy() { this.tone(660, 0.1, 'triangle', 0.12); setTimeout(() => this.tone(990, 0.16, 'triangle', 0.12), 90); },
+  denied() { this.tone(160, 0.18, 'square', 0.08, 110); },
+  sprout() { this.tone(440, 0.15, 'sine', 0.08, 880); },
+  festival() { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => this.tone(f, 0.22, 'triangle', 0.12), i * 110)); },
+  chirp() { if (Math.random() < 0.6) this.tone(rnd(1800, 2600), 0.08, 'sine', 0.03, rnd(2400, 3200)); },
+  // gentle plucky loop: one note every ~0.42s, pentatonic
+  music(dt) {
+    if (!this.ctx || this.muted) return;
+    this.musicTimer += dt;
+    if (this.musicTimer < 0.42) return;
+    this.musicTimer = 0;
+    const scale = [262, 294, 330, 392, 440, 523, 587];
+    const n = scale[this.musicStep % scale.length];
+    this.musicStep++;
+    if (this.musicStep % 8 === 3 || this.musicStep % 8 === 7) this.tone(n / 2, 0.5, 'triangle', 0.05);
+    else this.tone(n, 0.3, 'triangle', 0.045);
+  }
+};
+
+// ---------- game data ----------
+const CROPS = {
+  carrot:     { name: 'Carrot',     key: '1', color: '#ff7f2a', leaf: '#3da33d', cost: 2,  value: 6,  grow: 12, icon: '🥕' },
+  tomato:     { name: 'Tomato',     key: '2', color: '#e33e2b', leaf: '#2f8f2f', cost: 5,  value: 14, grow: 20, icon: '🍅' },
+  strawberry: { name: 'Strawberry', key: '3', color: '#ff4d6d', leaf: '#2f8f2f', cost: 8,  value: 22, grow: 26, icon: '🍓' },
+  pumpkin:    { name: 'Pumpkin',    key: '4', color: '#ff9f1c', leaf: '#2f8f2f', cost: 12, value: 35, grow: 36, icon: '🎃' },
+};
+const CROP_KEYS = ['carrot', 'tomato', 'strawberry', 'pumpkin'];
+const SEASONS = [
+  { name: 'Spring', mult: 1.15, sky: '#8fd3f4', grass: '#7ec850', bonus: 'carrot' },
+  { name: 'Summer', mult: 1.0,  sky: '#6ec6f0', grass: '#69b844', bonus: 'tomato' },
+  { name: 'Autumn', mult: 0.9,  sky: '#f4b183', grass: '#a8a04a', bonus: 'pumpkin' },
+  { name: 'Winter', mult: 0.6,  sky: '#cfe3f2', grass: '#9db98a', bonus: 'strawberry' },
+];
+const UPGRADES = [
+  { id: 'sprinkler', name: 'Sprinkler', key: '5', cost: 60, desc: 'Auto-waters every plot each morning' },
+  { id: 'fertilizer', name: 'Fertilizer', key: '6', cost: 40, desc: 'Crops grow 2x faster forever' },
+  { id: 'scarecrow', name: 'Scarecrow', key: '7', cost: 50, desc: 'Pests almost never visit' },
+  { id: 'goldencan', name: 'Golden Can', key: '8', cost: 80, desc: 'Water lasts twice as long' },
+];
+const DAY_LEN = 75;            // seconds per day
+const DAYS_PER_SEASON = 3;
+const COLS = 8, ROWS = 5;
+const GRID_X = 90, GRID_Y = 150, CELL = 96, GAP = 8;
+const FESTIVAL_EVERY = 12;     // days
+const GOAL_BASE = 120;         // season-goal coins, grows each season
+
+// ---------- state ----------
+function newPlot() { return { crop: null, growth: 0, water: 0, weed: false, tilled: false }; }
+function makeState() {
+  const plots = [];
+  for (let r = 0; r < ROWS; r++) { const row = []; for (let c = 0; c < COLS; c++) row.push(newPlot()); plots.push(row); }
+  return {
+    phase: 'title', // title | play | shop | pause | festival | gameover
+    day: 1, timeOfDay: 0.25, // 0..1 within the day
+    coins: 30, earned: 0, harvested: 0, planted: 0, squashed: 0, weedsPulled: 0,
+    selected: 'carrot',
+    seasonIdx: 0, goal: GOAL_BASE, goalMet: false,
+    plots,
+    gardener: { c: 3, r: 2, x: 0, y: 0, tx: 0, ty: 0, facing: 1, bob: 0 },
+    pests: [], rain: 0, rainTimer: 40, weedTimer: 14, pestTimer: 22,
+    upgrades: { sprinkler: false, fertilizer: false, scarecrow: false, goldencan: false },
+    floats: [], particles: [],
+    best: 0, message: '', messageT: 0,
+    shopSel: 0, festivalBonus: 0, festivalShown: false,
+    muted: false, time: 0,
+  };
+}
+let S = makeState();
+try { S.best = Number(localStorage.getItem('sprout-valley-best') || 0) || 0; } catch (e) {}
+
+function season() { return SEASONS[S.seasonIdx]; }
+function seasonDay() { return ((S.day - 1) % DAYS_PER_SEASON) + 1; }
+function plotCenter(c, r) { return { x: GRID_X + c * (CELL + GAP) + CELL / 2, y: GRID_Y + r * (CELL + GAP) + CELL / 2 }; }
+function plotAt(px, py) {
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const x = GRID_X + c * (CELL + GAP), y = GRID_Y + r * (CELL + GAP);
+    if (px >= x && px < x + CELL && py >= y && py < y + CELL) return { c, r };
+  }
+  return null;
+}
+function addFloat(x, y, text, color) { S.floats.push({ x, y, text, color: color || '#fff', t: 0 }); }
+function addParticles(x, y, color, n) {
+  for (let i = 0; i < (n || 10); i++) S.particles.push({ x, y, vx: rnd(-90, 90), vy: rnd(-140, -30), t: 0, life: rnd(0.4, 0.8), color });
+}
+function showMessage(text) { S.message = text; S.messageT = 3.2; }
+
+// ---------- actions ----------
+function interact() {
+  if (S.phase !== 'play') return;
+  const g = S.gardener, p = S.plots[g.r][g.c];
+  const ctr = plotCenter(g.c, g.r);
+  // squash a pest on this plot first
+  const pi = S.pests.findIndex(pt => pt.c === g.c && pt.r === g.r);
+  if (pi >= 0) {
+    S.pests.splice(pi, 1); S.squashed++;
+    addFloat(ctr.x, ctr.y - 20, 'Squashed! +2', '#ffe066');
+    addParticles(ctr.x, ctr.y, '#8a5a2b', 10);
+    S.coins += 2; S.earned += 2; AudioSys.squash(); return;
+  }
+  if (p.weed) {
+    p.weed = false; S.weedsPulled++;
+    addFloat(ctr.x, ctr.y - 20, 'Weed pulled!', '#b8e986');
+    addParticles(ctr.x, ctr.y, '#4a7c2f', 8);
+    AudioSys.weed(); return;
+  }
+  if (!p.crop) {
+    const crop = CROPS[S.selected];
+    if (S.coins < crop.cost) { showMessage('Not enough coins for ' + crop.name + ' seeds!'); AudioSys.denied(); return; }
+    S.coins -= crop.cost;
+    p.crop = S.selected; p.growth = 0; p.water = 0; p.tilled = true;
+    S.planted++;
+    addFloat(ctr.x, ctr.y - 20, crop.name + ' planted', '#fff');
+    addParticles(ctr.x, ctr.y, crop.leaf, 8);
+    AudioSys.plant(); return;
+  }
+  const crop = CROPS[p.crop];
+  const stage = growthStage(p);
+  if (stage >= 3) {
+    // harvest
+    let value = crop.value;
+    if (S.seasonIdx >= 0 && season().bonus === p.crop) value = Math.round(value * 1.5);
+    S.coins += value; S.earned += value; S.harvested++;
+    addFloat(ctr.x, ctr.y - 20, '+' + value + ' coins', '#ffd93b');
+    addParticles(ctr.x, ctr.y, crop.color, 14);
+    if (S.earned >= S.goal && !S.goalMet) { S.goalMet = true; showMessage('Season goal reached! Bonus +25 coins'); S.coins += 25; S.earned += 25; AudioSys.festival(); }
+    S.plots[g.r][g.c] = newPlot();
+    AudioSys.coin(); return;
+  }
+  // water it
+  if (p.water < 95) {
+    p.water = 100;
+    addFloat(ctr.x, ctr.y - 20, 'Watered', '#7ec8f7');
+    addParticles(ctr.x, ctr.y, '#4da6ff', 12);
+    AudioSys.water(); return;
+  }
+  showMessage(crop.name + ' is growing — keep it watered!');
+}
+function growthStage(p) {
+  if (!p.crop) return -1;
+  const f = p.growth / CROPS[p.crop].grow;
+  if (f >= 1) return 3;
+  if (f >= 0.66) return 2;
+  if (f >= 0.33) return 1;
+  return 0;
+}
+function buyUpgrade(id) {
+  const u = UPGRADES.find(x => x.id === id);
+  if (!u || S.upgrades[id]) return;
+  if (S.coins < u.cost) { showMessage('Not enough coins for ' + u.name + '!'); AudioSys.denied(); return; }
+  S.coins -= u.cost; S.upgrades[id] = true;
+  showMessage(u.name + ' bought! ' + u.desc);
+  AudioSys.buy();
+}
+function startGame() {
+  const best = S.best;
+  S = makeState(); S.best = best;
+  S.phase = 'play';
+  AudioSys.ensure();
+  showMessage('Plant seeds (1-4), water with E, harvest when ripe!');
+}
+function nextDay() {
+  S.day++;
+  S.timeOfDay = 0.08;
+  // season change?
+  if ((S.day - 1) % DAYS_PER_SEASON === 0 && S.day > 1) {
+    S.seasonIdx = (S.seasonIdx + 1) % 4;
+    S.goal = GOAL_BASE + (Math.floor((S.day - 1) / DAYS_PER_SEASON)) * 60;
+    S.goalMet = false;
+    showMessage('New season: ' + season().name + '! Goal: ' + S.goal + ' coins');
+  }
+  if (S.upgrades.sprinkler) {
+    for (const row of S.plots) for (const p of row) if (p.crop) p.water = 100;
+    showMessage('Sprinkler watered everything!');
+  }
+  if (S.day % FESTIVAL_EVERY === 0) {
+    S.phase = 'festival';
+    S.festivalBonus = 20 + S.harvested * 2;
+    S.coins += S.festivalBonus; S.earned += S.festivalBonus;
+    AudioSys.festival();
+  }
+  if (S.rain > 0) S.rain = 0;
+}
+
+// ---------- update ----------
+function update(dt) {
+  S.time += dt;
+  if (S.phase === 'play') AudioSys.music(dt);
+  if (S.messageT > 0) S.messageT -= dt;
+  for (const f of S.floats) { f.t += dt; f.y -= 34 * dt; }
+  S.floats = S.floats.filter(f => f.t < 1.1);
+  for (const pt of S.particles) { pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 320 * dt; }
+  S.particles = S.particles.filter(p => p.t < p.life);
+  if (S.phase !== 'play') return;
+
+  // day clock
+  S.timeOfDay += dt / DAY_LEN;
+  if (S.timeOfDay >= 1) nextDay();
+  if (S.phase !== 'play') return; // festival may have triggered
+
+  // gardener smooth movement
+  const g = S.gardener;
+  const ctr = plotCenter(g.c, g.r);
+  g.x = lerp(g.x, ctr.x, Math.min(1, dt * 12));
+  g.y = lerp(g.y, ctr.y, Math.min(1, dt * 12));
+  g.bob += dt * (Math.abs(g.x - ctr.x) > 2 || Math.abs(g.y - ctr.y) > 2 ? 10 : 2);
+
+  // weather: rain comes and goes
+  S.rainTimer -= dt;
+  if (S.rainTimer <= 0) {
+    if (S.rain > 0) { S.rain = 0; S.rainTimer = rnd(35, 70); }
+    else if (Math.random() < 0.45) {
+      S.rain = rnd(6, 12);
+      for (const row of S.plots) for (const p of row) if (p.crop) p.water = 100;
+      showMessage('Rain! All crops watered for free');
+      S.rainTimer = rnd(45, 80);
+    } else S.rainTimer = rnd(25, 50);
+  }
+  if (S.rain > 0) S.rain -= dt;
+
+  // crops grow only while watered and weed-free
+  const mult = season().mult * (S.upgrades.fertilizer ? 2 : 1);
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const p = S.plots[r][c];
+    if (!p.crop) continue;
+    const drain = (S.upgrades.goldencan ? 1.6 : 3.2) * (S.rain > 0 ? 0 : 1);
+    p.water = Math.max(0, p.water - drain * dt);
+    if (p.water > 0 && !p.weed) {
+      const before = growthStage(p);
+      p.growth += dt * mult;
+      if (growthStage(p) > before && growthStage(p) === 3) {
+        const cc = plotCenter(c, r);
+        addFloat(cc.x, cc.y - 26, CROPS[p.crop].name + ' ready!', '#ffd93b');
+        AudioSys.sprout();
+      }
+    }
+  }
+
+  // weeds
+  S.weedTimer -= dt;
+  if (S.weedTimer <= 0) {
+    S.weedTimer = rnd(9, 16);
+    const c = rndi(0, COLS - 1), r = rndi(0, ROWS - 1);
+    const p = S.plots[r][c];
+    if (!p.weed) { p.weed = true; }
+  }
+
+  // pests
+  S.pestTimer -= dt;
+  const pestChance = S.upgrades.scarecrow ? 0.12 : 1;
+  if (S.pestTimer <= 0) {
+    S.pestTimer = rnd(16, 26);
+    if (Math.random() < pestChance && S.pests.length < 4) {
+      const targets = [];
+      for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (S.plots[r][c].crop) targets.push({ c, r });
+      if (targets.length) {
+        const t = pick(targets);
+        S.pests.push({ c: t.c, r: t.r, x: plotCenter(t.c, t.r).x + rnd(-30, 30), y: plotCenter(t.c, t.r).y - 60, eat: 0, kind: pick(['aphid', 'snail']) });
+        showMessage('A pest is nibbling your crops! Squash it (E)');
+      }
+    }
+  }
+  for (const pt of S.pests) {
+    const ctr2 = plotCenter(pt.c, pt.r);
+    pt.y = lerp(pt.y, ctr2.y, Math.min(1, dt * 1.5));
+    pt.x = lerp(pt.x, ctr2.x, Math.min(1, dt * 1.5));
+    if (Math.abs(pt.y - ctr2.y) < 6) {
+      pt.eat += dt;
+      const p = S.plots[pt.r][pt.c];
+      if (p && p.crop) {
+        p.growth = Math.max(0, p.growth - dt * 1.2);
+        if (p.growth <= 0 && Math.random() < dt * 0.2) {
+          S.plots[pt.r][pt.c] = newPlot();
+          showMessage('A pest ate your ' + CROPS[p.crop].name + '!');
+          S.pests.splice(S.pests.indexOf(pt), 1);
+        }
+      }
+    }
+  }
+
+  // birdsong ambience
+  if (Math.random() < dt * 0.25) AudioSys.chirp();
+
+  // best score
+  if (S.earned > S.best) {
+    S.best = S.earned;
+    try { localStorage.setItem('sprout-valley-best', String(S.best)); } catch (e) {}
+  }
+}
+
+// ---------- input ----------
+const keys = {};
+function moveGardener(dc, dr) {
+  if (S.phase !== 'play') return;
+  const g = S.gardener;
+  g.c = clamp(g.c + dc, 0, COLS - 1);
+  g.r = clamp(g.r + dr, 0, ROWS - 1);
+  if (dc !== 0) g.facing = dc;
+}
+window.addEventListener('keydown', (e) => {
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  AudioSys.ensure();
+  if (S.phase === 'title' && (k === 'enter' || k === ' ')) { startGame(); return; }
+  if (S.phase === 'festival' && (k === 'enter' || k === ' ')) { S.phase = 'play'; return; }
+  if (S.phase === 'gameover' && (k === 'enter' || k === ' ')) { startGame(); return; }
+  if (k === 'm') { S.muted = !S.muted; AudioSys.muted = S.muted; return; }
+  if (k === 'p' || k === 'escape') {
+    if (S.phase === 'play') S.phase = 'pause';
+    else if (S.phase === 'pause') S.phase = 'play';
+    else if (S.phase === 'shop') S.phase = 'play';
+    return;
+  }
+  if (k === 'b') {
+    if (S.phase === 'play') S.phase = 'shop';
+    else if (S.phase === 'shop') S.phase = 'play';
+    return;
+  }
+  if (S.phase === 'shop') {
+    if (k === 'arrowup' || k === 'w') S.shopSel = (S.shopSel + UPGRADES.length - 1) % UPGRADES.length;
+    if (k === 'arrowdown' || k === 's') S.shopSel = (S.shopSel + 1) % UPGRADES.length;
+    if (k === 'enter' || k === ' ') buyUpgrade(UPGRADES[S.shopSel].id);
+    const ui = UPGRADES.findIndex(u => u.key === k);
+    if (ui >= 0) buyUpgrade(UPGRADES[ui].id);
+    return;
+  }
+  if (S.phase !== 'play') return;
+  if (k === 'arrowleft' || k === 'a') moveGardener(-1, 0);
+  if (k === 'arrowright' || k === 'd') moveGardener(1, 0);
+  if (k === 'arrowup' || k === 'w') moveGardener(0, -1);
+  if (k === 'arrowdown' || k === 's') moveGardener(0, 1);
+  if (k === 'e' || k === ' ') interact();
+  const ci = CROP_KEYS.findIndex(c => CROPS[c].key === k);
+  if (ci >= 0) S.selected = CROP_KEYS[ci];
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+});
+window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+
+cv.addEventListener('click', (e) => {
+  AudioSys.ensure();
+  const rect = cv.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (W / rect.width);
+  const y = (e.clientY - rect.top) * (H / rect.height);
+  if (S.phase === 'title') { startGame(); return; }
+  if (S.phase === 'festival') { S.phase = 'play'; return; }
+  if (S.phase === 'gameover') { startGame(); return; }
+  if (S.phase === 'pause') { S.phase = 'play'; return; }
+  // seed bar clicks
+  for (let i = 0; i < CROP_KEYS.length; i++) {
+    const bx = 20 + i * 132, by = H - 62;
+    if (S.phase === 'play' && x >= bx && x < bx + 124 && y >= by && y < by + 50) { S.selected = CROP_KEYS[i]; return; }
+  }
+  // shop button
+  if (S.phase === 'play' && x >= W - 180 && x < W - 20 && y >= H - 62 && y < H - 12) { S.phase = 'shop'; return; }
+  if (S.phase === 'shop') {
+    for (let i = 0; i < UPGRADES.length; i++) {
+      const by = 210 + i * 86;
+      if (x >= 340 && x < 940 && y >= by && y < by + 74) { buyUpgrade(UPGRADES[i].id); return; }
+    }
+    if (x >= 560 && x < 720 && y >= 580 && y < 626) { S.phase = 'play'; return; }
+    return;
+  }
+  if (S.phase !== 'play') return;
+  // click a pest directly
+  const pest = S.pests.find(pt => Math.hypot(pt.x - x, pt.y - y) < 34);
+  if (pest) {
+    S.pests.splice(S.pests.indexOf(pest), 1); S.squashed++;
+    S.coins += 2; S.earned += 2;
+    addFloat(pest.x, pest.y - 20, 'Squashed! +2', '#ffe066');
+    addParticles(pest.x, pest.y, '#8a5a2b', 10);
+    AudioSys.squash(); return;
+  }
+  const cell = plotAt(x, y);
+  if (cell) { S.gardener.c = cell.c; S.gardener.r = cell.r; interact(); }
+});
+
+// ---------- rendering ----------
+function drawSunMoon() {
+  const t = S.timeOfDay; // 0 dawn .. 0.5 noon .. 1 dusk
+  const sx = lerp(80, W - 80, t);
+  const sy = 90 + Math.sin(t * Math.PI) * -40;
+  ctx.save();
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = '#ffd93b';
+  ctx.beginPath(); ctx.arc(sx, sy, 30, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,217,59,0.25)';
+  ctx.beginPath(); ctx.arc(sx, sy, 44, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawCloud(x, y, s) {
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.beginPath();
+  ctx.arc(x, y, 18 * s, 0, Math.PI * 2);
+  ctx.arc(x + 20 * s, y - 8 * s, 22 * s, 0, Math.PI * 2);
+  ctx.arc(x + 44 * s, y, 18 * s, 0, Math.PI * 2);
+  ctx.fill();
+}
+function drawPlot(c, r) {
+  const x = GRID_X + c * (CELL + GAP), y = GRID_Y + r * (CELL + GAP);
+  const p = S.plots[r][c];
+  const cx = x + CELL / 2, cy = y + CELL / 2;
+  // soil
+  ctx.fillStyle = p.tilled || p.crop ? '#6b4a2f' : '#8a6a44';
+  ctx.beginPath(); ctx.roundRect(x, y, CELL, CELL, 12); ctx.fill();
+  ctx.fillStyle = p.tilled || p.crop ? '#5a3d26' : '#75593a';
+  for (let i = 0; i < 3; i++) {
+    ctx.fillRect(x + 10, y + 22 + i * 26, CELL - 20, 5);
+  }
+  if (p.water > 0 && p.crop) {
+    ctx.fillStyle = 'rgba(70,130,200,0.35)';
+    ctx.beginPath(); ctx.roundRect(x + 4, y + CELL - 18, CELL - 8, 12, 6); ctx.fill();
+  }
+  // weed
+  if (p.weed) {
+    ctx.strokeStyle = '#4a7c2f'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath(); ctx.moveTo(cx + i * 18, cy + 20);
+      ctx.quadraticCurveTo(cx + i * 22, cy - 6, cx + i * 14, cy - 22); ctx.stroke();
+    }
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 13px system-ui';
+    ctx.fillText('WEED', cx - 18, cy + 34);
+  }
+  // crop
+  if (p.crop) {
+    const crop = CROPS[p.crop];
+    const stage = growthStage(p);
+    const sway = Math.sin(S.time * 2 + c * 1.3 + r) * 2;
+    if (stage === 0) {
+      ctx.strokeStyle = crop.leaf; ctx.lineWidth = 4; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(cx, cy + 14); ctx.lineTo(cx - 6, cy - 4); ctx.moveTo(cx, cy + 14); ctx.lineTo(cx + 6, cy - 4); ctx.stroke();
+    } else if (stage === 1) {
+      ctx.strokeStyle = crop.leaf; ctx.lineWidth = 5; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(cx, cy + 16);
+      ctx.quadraticCurveTo(cx + sway, cy - 6, cx + sway * 2, cy - 18); ctx.stroke();
+      ctx.fillStyle = crop.leaf;
+      ctx.beginPath(); ctx.ellipse(cx - 12, cy - 8, 12, 6, -0.5, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(cx + 12, cy - 8, 12, 6, 0.5, 0, Math.PI * 2); ctx.fill();
+    } else if (stage === 2) {
+      ctx.strokeStyle = crop.leaf; ctx.lineWidth = 6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(cx, cy + 18);
+      ctx.quadraticCurveTo(cx + sway, cy - 10, cx + sway * 2, cy - 30); ctx.stroke();
+      ctx.fillStyle = crop.leaf;
+      for (const dx of [-16, 0, 16]) {
+        ctx.beginPath(); ctx.ellipse(cx + dx, cy - 14, 13, 7, dx * 0.03, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.fillStyle = crop.color;
+      ctx.beginPath(); ctx.arc(cx, cy - 26, 7, 0, Math.PI * 2); ctx.fill();
+    } else {
+      // ripe: big fruit + sparkle
+      ctx.strokeStyle = crop.leaf; ctx.lineWidth = 6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(cx, cy + 18);
+      ctx.quadraticCurveTo(cx + sway, cy - 8, cx + sway * 2, cy - 26); ctx.stroke();
+      ctx.fillStyle = crop.leaf;
+      ctx.beginPath(); ctx.ellipse(cx - 16, cy - 12, 14, 7, -0.5, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(cx + 16, cy - 12, 14, 7, 0.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = crop.color;
+      const pulse = 1 + Math.sin(S.time * 4) * 0.06;
+      ctx.beginPath(); ctx.arc(cx, cy - 24, 15 * pulse, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.beginPath(); ctx.arc(cx - 5, cy - 29, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 15px system-ui';
+      ctx.fillText('READY!', cx - 26, cy + 36);
+    }
+  }
+  // water meter when planted and not full
+  if (p.crop && growthStage(p) < 3) {
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(x + 8, y + 6, CELL - 16, 6);
+    ctx.fillStyle = p.water > 25 ? '#4da6ff' : '#ff8c42';
+    ctx.fillRect(x + 8, y + 6, (CELL - 16) * (p.water / 100), 6);
+  }
+}
+function drawPest(pt) {
+  ctx.save();
+  ctx.translate(pt.x, pt.y);
+  if (pt.kind === 'snail') {
+    ctx.fillStyle = '#c9a06a';
+    ctx.beginPath(); ctx.ellipse(0, 0, 14, 9, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#8a5a2b';
+    ctx.beginPath(); ctx.arc(0, -6, 10, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#d9b380';
+    ctx.beginPath(); ctx.arc(0, -6, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#8a5a2b'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(10, -4); ctx.lineTo(16, -10); ctx.moveTo(12, -4); ctx.lineTo(18, -8); ctx.stroke();
+  } else {
+    ctx.fillStyle = '#3d2b1f';
+    ctx.beginPath(); ctx.ellipse(0, 0, 10, 7, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#5a3d26';
+    ctx.beginPath(); ctx.arc(8, -2, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#3d2b1f'; ctx.lineWidth = 2;
+    for (let i = -1; i <= 1; i++) { ctx.beginPath(); ctx.moveTo(i * 5, 6); ctx.lineTo(i * 5 + 3, 11); ctx.stroke(); }
+  }
+  ctx.restore();
+  ctx.fillStyle = '#ff5a5a'; ctx.font = 'bold 12px system-ui';
+  ctx.fillText('PEST!', pt.x - 18, pt.y - 22);
+}
+function drawGardener() {
+  const g = S.gardener;
+  const bob = Math.sin(g.bob) * 2;
+  const x = g.x, y = g.y + bob * 0.4;
+  ctx.save();
+  ctx.translate(x, y);
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(0, 30, 22, 7, 0, 0, Math.PI * 2); ctx.fill();
+  // body (overalls)
+  ctx.fillStyle = '#3a6fd8';
+  ctx.beginPath(); ctx.roundRect(-13, 2, 26, 26, 8); ctx.fill();
+  // shirt arms
+  ctx.fillStyle = '#e74c3c';
+  ctx.beginPath(); ctx.roundRect(-19, 4, 8, 16, 4); ctx.fill();
+  ctx.beginPath(); ctx.roundRect(11, 4, 8, 16, 4); ctx.fill();
+  // head
+  ctx.fillStyle = '#f2c89b';
+  ctx.beginPath(); ctx.arc(0, -10, 13, 0, Math.PI * 2); ctx.fill();
+  // straw hat
+  ctx.fillStyle = '#f4d35e';
+  ctx.beginPath(); ctx.ellipse(0, -16, 20, 6, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -18, 11, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#c0392b';
+  ctx.fillRect(-11, -19, 22, 3);
+  // eyes
+  ctx.fillStyle = '#222';
+  ctx.beginPath(); ctx.arc(-4 + g.facing * 2, -11, 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(5 + g.facing * 2, -11, 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  // selection ring on current plot
+  const p = S.plots[g.r][g.c];
+  const px = GRID_X + g.c * (CELL + GAP), py = GRID_Y + g.r * (CELL + GAP);
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 3;
+  ctx.setLineDash([8, 6]);
+  ctx.beginPath(); ctx.roundRect(px - 3, py - 3, CELL + 6, CELL + 6, 14); ctx.stroke();
+  ctx.setLineDash([]);
+  // hint above gardener
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.font = 'bold 12px system-ui';
+  let hint = '';
+  if (S.pests.some(pt => pt.c === g.c && pt.r === g.r)) hint = 'E: SQUASH PEST';
+  else if (p.weed) hint = 'E: PULL WEED';
+  else if (!p.crop) hint = 'E: PLANT ' + CROPS[S.selected].name.toUpperCase() + ' (' + CROPS[S.selected].cost + 'c)';
+  else if (growthStage(p) >= 3) hint = 'E: HARVEST +' + CROPS[p.crop].value + 'c';
+  else if (p.water < 95) hint = 'E: WATER';
+  else hint = 'GROWING…';
+  const tw = ctx.measureText(hint).width;
+  ctx.beginPath(); ctx.roundRect(x - tw / 2 - 8, y - 52, tw + 16, 20, 10); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.fillText(hint, x - tw / 2, y - 38);
+}
+function drawSidePanel() {
+  const px = 950, py = 150, pw = 310;
+  const owned = UPGRADES.filter(u => S.upgrades[u.id]).map(u => u.name);
+  const lines = [
+    '🌿 ' + season().name + ' bonus: ' + CROPS[season().bonus].name + ' 1.5x',
+    '🐛 Pests squashed: ' + S.squashed,
+    '🌱 Weeds pulled: ' + S.weedsPulled,
+    '⭐ Upgrades: ' + (owned.length ? owned.join(', ') : 'none yet'),
+  ];
+  const controls = [
+    'Move: WASD / Arrows',
+    'E: plant • water • harvest',
+    '1-4: pick a seed',
+    'B: shop • P: pause • M: mute',
+    'Click a plot to work it',
+  ];
+  const h = 34 + lines.length * 24 + 14 + controls.length * 22 + 16;
+  ctx.fillStyle = 'rgba(20,40,24,0.85)';
+  ctx.beginPath(); ctx.roundRect(px, py, pw, h, 12); ctx.fill();
+  ctx.fillStyle = '#ffe066'; ctx.font = 'bold 16px system-ui';
+  ctx.fillText('Garden Notes', px + 16, py + 26);
+  ctx.fillStyle = '#fff'; ctx.font = '14px system-ui';
+  lines.forEach((l, i) => ctx.fillText(l, px + 16, py + 54 + i * 24));
+  ctx.fillStyle = '#cfe8c0'; ctx.font = '13px system-ui';
+  controls.forEach((l, i) => ctx.fillText(l, px + 16, py + 54 + lines.length * 24 + 12 + i * 22));
+}
+function drawHUD() {
+  // top bar
+  ctx.fillStyle = 'rgba(20,40,24,0.85)';
+  ctx.fillRect(0, 0, W, 64);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 22px system-ui';
+  ctx.fillText('🌱 Sprout Valley', 20, 40);
+  const sn = season();
+  ctx.font = 'bold 17px system-ui';
+  ctx.fillStyle = '#ffe066';
+  ctx.fillText('Day ' + S.day + ' • ' + sn.name + ' ' + seasonDay() + '/' + DAYS_PER_SEASON, 300, 39);
+  // day progress sun bar
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.fillRect(520, 26, 150, 10);
+  ctx.fillStyle = '#ffd93b';
+  ctx.fillRect(520, 26, 150 * S.timeOfDay, 10);
+  ctx.fillStyle = '#fff'; ctx.font = '15px system-ui';
+  ctx.fillText(S.rain > 0 ? '🌧 Rain' : '☀️', 678, 37);
+  ctx.fillStyle = '#ffd93b'; ctx.font = 'bold 20px system-ui';
+  ctx.fillText('🪙 ' + S.coins, 740, 40);
+  ctx.fillStyle = '#fff'; ctx.font = '15px system-ui';
+  ctx.fillText('Earned ' + S.earned + ' / goal ' + S.goal + (S.goalMet ? ' ✓' : ''), 850, 30);
+  ctx.fillStyle = S.goalMet ? '#7CFC00' : '#ffb347';
+  ctx.fillRect(850, 38, 180 * clamp(S.earned / S.goal, 0, 1), 8);
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  ctx.fillRect(850, 38, 180, 8);
+  ctx.fillStyle = S.goalMet ? '#7CFC00' : '#ffb347';
+  ctx.fillRect(850, 38, 180 * clamp(S.earned / S.goal, 0, 1), 8);
+  ctx.fillStyle = '#fff'; ctx.font = '15px system-ui';
+  ctx.fillText('Best ' + S.best + '  •  Harvests ' + S.harvested, 1060, 39);
+  // seed bar
+  for (let i = 0; i < CROP_KEYS.length; i++) {
+    const key = CROP_KEYS[i], crop = CROPS[key];
+    const bx = 20 + i * 132, by = H - 62;
+    const sel = S.selected === key;
+    ctx.fillStyle = sel ? '#fff' : 'rgba(20,40,24,0.85)';
+    ctx.beginPath(); ctx.roundRect(bx, by, 124, 50, 10); ctx.fill();
+    ctx.fillStyle = sel ? '#222' : '#fff';
+    ctx.font = 'bold 15px system-ui';
+    ctx.fillText(crop.key + ' ' + crop.icon + ' ' + crop.name, bx + 10, by + 20);
+    ctx.font = '12px system-ui';
+    ctx.fillStyle = sel ? '#555' : '#cfe8c0';
+    ctx.fillText(crop.cost + 'c → ' + crop.value + 'c • ' + crop.grow + 's', bx + 10, by + 40);
+  }
+  // shop button
+  ctx.fillStyle = '#ff9f1c';
+  ctx.beginPath(); ctx.roundRect(W - 180, H - 62, 160, 50, 10); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.font = 'bold 16px system-ui';
+  ctx.fillText('🛒 SHOP (B)', W - 168, H - 32);
+  // message toast
+  if (S.messageT > 0 && S.message) {
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    const tw = ctx.measureText(S.message).width;
+    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 14, 76, tw + 28, 30, 15); ctx.fill();
+    ctx.fillStyle = '#ffe066'; ctx.font = 'bold 15px system-ui';
+    ctx.fillText(S.message, W / 2 - tw / 2, 96);
+  }
+}
+function drawShop() {
+  ctx.fillStyle = 'rgba(10,25,15,0.82)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 34px system-ui';
+  ctx.fillText('🛒 Garden Shop', 470, 120);
+  ctx.font = '16px system-ui'; ctx.fillStyle = '#cfe8c0';
+  ctx.fillText('Your coins: ' + S.coins + '  •  ↑↓ select • Enter buy • B close', 430, 152);
+  UPGRADES.forEach((u, i) => {
+    const y = 210 + i * 86;
+    const owned = S.upgrades[u.id];
+    const sel = S.shopSel === i;
+    ctx.fillStyle = sel ? '#fff' : 'rgba(255,255,255,0.12)';
+    ctx.beginPath(); ctx.roundRect(340, y, 600, 74, 12); ctx.fill();
+    ctx.fillStyle = sel ? '#222' : '#fff';
+    ctx.font = 'bold 20px system-ui';
+    ctx.fillText(u.key + '  ' + u.name + (owned ? '  ✓ OWNED' : '  —  ' + u.cost + ' coins'), 360, y + 30);
+    ctx.font = '15px system-ui';
+    ctx.fillStyle = sel ? '#555' : '#cfe8c0';
+    ctx.fillText(u.desc, 360, y + 56);
+  });
+  ctx.fillStyle = '#ff9f1c';
+  ctx.beginPath(); ctx.roundRect(560, 580, 160, 46, 10); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.font = 'bold 17px system-ui';
+  ctx.fillText('Close (B)', 592, 609);
+}
+function drawTitle() {
+  const sn = season();
+  ctx.fillStyle = sn.sky; ctx.fillRect(0, 0, W, H);
+  drawCloud(180, 110, 1.2); drawCloud(900, 80, 1); drawCloud(1050, 170, 0.8);
+  ctx.fillStyle = sn.grass; ctx.fillRect(0, 480, W, 240);
+  // decorative garden rows
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 10; c++) {
+    const x = 60 + c * 120, y = 520 + r * 60;
+    ctx.fillStyle = '#6b4a2f';
+    ctx.beginPath(); ctx.roundRect(x, y, 90, 34, 8); ctx.fill();
+    ctx.fillStyle = ['#ff7f2a', '#e33e2b', '#ff4d6d', '#ff9f1c'][((r * 3 + c) % 4)];
+    ctx.beginPath(); ctx.arc(x + 45, y + 8, 12, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#2f8f2f'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(x + 45, y + 18); ctx.lineTo(x + 45, y + 30); ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(20,40,24,0.55)';
+  ctx.beginPath(); ctx.roundRect(240, 130, 800, 250, 20); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 64px system-ui';
+  ctx.fillText('🌱 Sprout Valley', 330, 220);
+  ctx.font = '24px system-ui'; ctx.fillStyle = '#ffe066';
+  ctx.fillText('Grow the best garden — plant, water, harvest!', 350, 265);
+  ctx.font = '17px system-ui'; ctx.fillStyle = '#fff';
+  ctx.fillText('Plant seeds (1-4) • Water with E • Harvest ripe crops for coins', 360, 310);
+  ctx.fillText('Pull weeds, squash pests, buy upgrades, beat the season goal!', 360, 340);
+  ctx.fillStyle = '#ff9f1c';
+  ctx.beginPath(); ctx.roundRect(520, 400, 240, 56, 12); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.font = 'bold 22px system-ui';
+  ctx.fillText('▶  Start Gardening', 545, 436);
+  ctx.fillStyle = '#fff'; ctx.font = '15px system-ui';
+  ctx.fillText('Best earnings: ' + S.best + ' coins  •  Press Enter or click to start', 470, 496);
+  ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.font = '13px system-ui';
+  ctx.fillText('WASD/Arrows move • E interact • B shop • P pause • M mute', 480, 700);
+}
+function drawFestival() {
+  ctx.fillStyle = 'rgba(20,40,24,0.9)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#ffd93b'; ctx.font = 'bold 52px system-ui';
+  ctx.fillText('🎉 Harvest Festival!', 380, 220);
+  ctx.fillStyle = '#fff'; ctx.font = '22px system-ui';
+  ctx.fillText('Day ' + S.day + ' — the village celebrates your garden!', 400, 280);
+  ctx.font = '20px system-ui'; ctx.fillStyle = '#ffe066';
+  ctx.fillText('Festival bonus: +' + S.festivalBonus + ' coins (' + S.harvested + ' harvests so far)', 400, 330);
+  ctx.fillStyle = '#cfe8c0'; ctx.font = '17px system-ui';
+  ctx.fillText('Keep growing — the next season brings a new goal!', 410, 380);
+  ctx.fillStyle = '#ff9f1c';
+  ctx.beginPath(); ctx.roundRect(520, 440, 240, 56, 12); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.font = 'bold 20px system-ui';
+  ctx.fillText('Back to garden', 545, 476);
+}
+function drawPause() {
+  ctx.fillStyle = 'rgba(10,25,15,0.75)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 44px system-ui';
+  ctx.fillText('Paused', 570, 320);
+  ctx.font = '18px system-ui'; ctx.fillStyle = '#cfe8c0';
+  ctx.fillText('Press P or click to keep gardening', 490, 360);
+}
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(20,40,24,0.9)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 44px system-ui';
+  ctx.fillText('Season Complete!', 450, 300);
+  ctx.font = '20px system-ui'; ctx.fillStyle = '#ffe066';
+  ctx.fillText('You earned ' + S.earned + ' coins over ' + S.day + ' days', 460, 350);
+  ctx.fillStyle = '#ff9f1c';
+  ctx.beginPath(); ctx.roundRect(520, 420, 240, 56, 12); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.font = 'bold 20px system-ui';
+  ctx.fillText('Play again', 565, 456);
+}
+function render() {
+  const sn = season();
+  if (S.phase === 'title') { drawTitle(); return; }
+  // field
+  ctx.fillStyle = sn.sky; ctx.fillRect(0, 0, W, H);
+  drawSunMoon();
+  drawCloud(120 + (S.time * 6 % 1100), 96, 1);
+  drawCloud(700 + (S.time * 4 % 900), 70, 0.8);
+  ctx.fillStyle = sn.grass; ctx.fillRect(0, 130, W, H - 130);
+  // fence
+  ctx.fillStyle = '#8a6a44';
+  ctx.fillRect(40, 128, W - 80, 8);
+  for (let x = 60; x < W - 40; x += 90) ctx.fillRect(x, 110, 10, 34);
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) drawPlot(c, r);
+  for (const pt of S.pests) drawPest(pt);
+  drawGardener();
+  drawSidePanel();
+  // rain
+  if (S.rain > 0) {
+    ctx.strokeStyle = 'rgba(120,170,255,0.6)'; ctx.lineWidth = 2;
+    for (let i = 0; i < 60; i++) {
+      const rx = (i * 137 + S.time * 300) % W;
+      const ry = (i * 89 + S.time * 500) % H;
+      ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(rx - 6, ry + 16); ctx.stroke();
+    }
+  }
+  // particles + floats
+  for (const pt of S.particles) {
+    ctx.globalAlpha = 1 - pt.t / pt.life;
+    ctx.fillStyle = pt.color;
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.font = 'bold 15px system-ui';
+  for (const f of S.floats) {
+    ctx.globalAlpha = 1 - f.t / 1.1;
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x - ctx.measureText(f.text).width / 2, f.y);
+  }
+  ctx.globalAlpha = 1;
+  // dusk tint
+  if (S.timeOfDay > 0.85) {
+    ctx.fillStyle = 'rgba(30,20,60,' + ((S.timeOfDay - 0.85) / 0.15 * 0.35) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  drawHUD();
+  if (S.phase === 'shop') drawShop();
+  else if (S.phase === 'festival') drawFestival();
+  else if (S.phase === 'pause') drawPause();
+  else if (S.phase === 'gameover') drawGameOver();
+}
+
+// ---------- main loop ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ---------- shot staging (?shot=) for screenshots ----------
+// ?shot=title | day | pest | shop — deterministic-ish staged scenes.
+(function stageShot() {
+  const q = new URLSearchParams(location.search);
+  const shot = q.get('shot');
+  if (!shot) return;
+  if (shot === 'title') { S.phase = 'title'; return; }
+  startGame();
+  const rng = mulberry32(7);
+  if (shot === 'day' || shot === 'pest' || shot === 'shop') {
+    const plan = [
+      ['carrot', 0, 0], ['carrot', 1, 0], ['tomato', 2, 0], ['tomato', 3, 0],
+      ['strawberry', 4, 0], ['pumpkin', 5, 0], ['carrot', 6, 0], ['tomato', 7, 0],
+      ['tomato', 0, 1], ['strawberry', 1, 1], ['pumpkin', 2, 1], ['carrot', 3, 1],
+      ['carrot', 4, 1], ['tomato', 5, 1], ['strawberry', 6, 1], ['pumpkin', 7, 1],
+      ['carrot', 0, 2], ['tomato', 1, 2], ['carrot', 2, 2], ['strawberry', 3, 2],
+      ['pumpkin', 4, 2], ['tomato', 5, 2], ['carrot', 6, 2], ['tomato', 7, 2],
+      ['carrot', 0, 3], ['tomato', 1, 3], ['strawberry', 2, 3], ['pumpkin', 3, 3],
+    ];
+    for (const [crop, c, r] of plan) {
+      const p = S.plots[r][c];
+      p.crop = crop; p.tilled = true; p.water = 100;
+      p.growth = CROPS[crop].grow * (0.25 + rng() * 0.75);
+    }
+    // a few ripe ones
+    S.plots[1][2].growth = CROPS.pumpkin.grow;
+    S.plots[0][4].growth = CROPS.strawberry.grow;
+    S.plots[2][5].growth = CROPS.tomato.grow;
+    S.plots[3][1].growth = CROPS.tomato.grow;
+    S.plots[0][0].weed = true;
+    S.coins = 142; S.earned = 96; S.harvested = 14; S.planted = 28;
+    S.gardener.c = 3; S.gardener.r = 2;
+    const ctr = plotCenter(3, 2);
+    S.gardener.x = ctr.x; S.gardener.y = ctr.y;
+    S.timeOfDay = 0.35;
+  }
+  if (shot === 'pest') {
+    S.pests.push({ c: 2, r: 1, x: plotCenter(2, 1).x, y: plotCenter(2, 1).y, eat: 0, kind: 'snail' });
+    S.pests.push({ c: 5, r: 2, x: plotCenter(5, 2).x - 10, y: plotCenter(5, 2).y - 10, eat: 0, kind: 'aphid' });
+    showMessage('A pest is nibbling your crops! Squash it (E)');
+    S.messageT = 99;
+  }
+  if (shot === 'shop') {
+    S.coins = 142; S.upgrades.sprinkler = true; S.phase = 'shop'; S.shopSel = 1;
+  }
+})();
+
+window.__sproutvalley = { get state() { return S; }, CROPS, SEASONS, UPGRADES, startGame, interact, buyUpgrade };
+statusEl.textContent = 'Sprout Valley loaded — press Enter or click to start gardening.';
+</script>
+</body>
+</html>
